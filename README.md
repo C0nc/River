@@ -27,6 +27,19 @@ Please refer to the
 - MIBI TNBC disease dataset [Tutorial][link-tutorial_5]. (Can be downloaded by `pysodb` package)
 - CODEX lupus dataset [Tutorial][link-tutorial_6]. (Can be downloaded by `pysodb` package)
 
+## Batch correction and saved models
+
+```python
+# Batch correction: at least one batch must contain more than one label
+gene_expression, spatial, y, overlap, batch = get_the_multi_feature(
+    adata_list, matching_list, batch='batch', label_key='disease')
+model = River(gene_expression=gene_expression, spatial=spatial, label=y, batch=batch)
+
+# Save and load weights (build River with the same genes, classes and batches first)
+model.save_model('river_model.pt')
+model.load_model('river_model.pt')
+```
+
 ## Installation
 
 1. Create a conda environment

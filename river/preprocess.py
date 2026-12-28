@@ -40,8 +40,6 @@ def do_slat_pair(adata1, adata2, feature='pca'):
     return [adata1, adata2], [best]
 
 
-
-
 def get_the_feature(adata_list, matching_list, label_key=None):
     """Stack expression, aligned coordinates, class IDs and shared gene names.
 
@@ -93,56 +91,37 @@ def get_the_feature(adata_list, matching_list, label_key=None):
     return np.concatenate(expressions), np.concatenate(spatials), y.astype(np.int64, copy=False), overlap
 
 
-def get_the_multi_feature(adata_list, matching_list):
-    
-    overlap = set(adata_list[0].var_names.tolist())
-    
-    for adata in adata_list[1:]:
-        
-        overlap &= set(adata.var_names.tolist())
-        
-    overlap = sorted(list(overlap))
+def get_the_multi_feature(adata_list, matching_list, batch, label_key=None):
+    """get_the_feature plus a one-hot batch indicator for batch correction.
 
-    X1 = adata_list[0][:,overlap].X.toarray()
+    batch: name of an obs column, or a list with one batch name per slice.
+    Returns (expression, coordinates, class IDs, gene names, one-hot batch).
+    Pass the last item to River(..., batch=...).
 
-    y1 = adata_list[0][:,overlap].obsm['spatial']
-    
-    X1_addition = np.ones((y1.shape[0], 1)) * 0
-    
-    X = [np.concatenate((X1, X1_addition), axis=1)]
-    
-    y = [y1]
-    
-    y_1 = [np.array([0] * adata_list[0].X.shape[0])]
-    
-    
-    for i, adata in enumerate(adata_list[1:]):
-        
-        if len(matching_list[i].shape)>1:
-        
-            tmp_y1 = y1[matching_list[i][1]]
-        
-            tmp_y1[...,-1] = np.ones((tmp_y1.shape[0])) * (i+1)
-        
-            y.append(tmp_y1)
-            
-            X.append(adata[matching_list[i][0],overlap].X.toarray())
-            
-            y_1.append(np.array([i+1] * adata[matching_list[i][0],overlap].X.shape[0]))
-        
+    Batch must not determine the label. If each slice is its own batch and also
+    its own class, no method can separate the two, and River raises an error.
+    """
+    expression, spatial, y, overlap = get_the_feature(adata_list, matching_list, label_key)
+
+    if not isinstance(batch, str) and len(batch) != len(adata_list):
+        raise ValueError("Provide one batch name per slice")
+    batches = []
+    for i, adata in enumerate(adata_list):
+        if isinstance(batch, str):
+            if batch not in adata.obs:
+                raise KeyError(f"Missing obs column {batch!r} in slice {i}")
+            values = adata.obs[batch].to_numpy(dtype=object)
         else:
-            
-            tmp_y1 = y1[matching_list[i]]
-            
-            X1_addition = np.ones((tmp_y1.shape[0], 1)) * (i+1)
-            
-            y.append(tmp_y1)
-            
-            X.append(np.concatenate((adata[:,overlap].X.toarray(), X1_addition), axis=1))
-            
-            y_1.append(np.array([i+1] * adata[:,overlap].X.shape[0]))
-  
-    return  np.concatenate(X, axis=0), np.concatenate(spatials, axis=0), np.concatenate(y, axis=0).astype(int), adata_list[0].var_names.tolist() 
+            values = np.full(adata.n_obs, batch[i], dtype=object)
+        # Paired matches may subset, reorder or repeat query cells.
+        if i and matching_list[i - 1].ndim > 1:
+            values = values[matching_list[i - 1][0]]
+        batches.append(values)
+    codes, names = pd.factorize(np.concatenate(batches), sort=True)
+    if (codes < 0).any():
+        raise ValueError("Missing batch values")
+
+    return expression, spatial, y, overlap, np.eye(len(names), dtype=np.float32)[codes]
 
 
 def get_the_sim_feature(adata_list):

@@ -18,14 +18,26 @@ from .model import SimpleNN
 
 
 class River:
-    def __init__(self, gene_expression, spatial, label):
+    def __init__(self, gene_expression, spatial, label, batch=None):
+        """batch: optional one-hot batch matrix from get_the_multi_feature."""
+        if batch is not None:
+            batch = np.asarray(batch, dtype=np.float32)
+            if batch.ndim != 2 or len(batch) != len(label):
+                raise ValueError("batch must be a (cells, batches) one-hot matrix")
+            if all(len(np.unique(label[column > 0])) <= 1 for column in batch.T):
+                raise ValueError(
+                    "Every batch contains a single label, so batch and label cannot be "
+                    "separated. Batch correction needs batches that span labels."
+                )
         self.gene_expression = gene_expression
         self.spatial = spatial
         self.label = label
         self.device = 'cuda'
-        self.model = SimpleNN(gene_expression.shape[1], spatial.shape[1], np.unique(label).shape[0]).to(self.device)
+        self.model = SimpleNN(gene_expression.shape[1], spatial.shape[1], np.unique(label).shape[0],
+                              batch_dim=0 if batch is None else batch.shape[1]).to(self.device)
         self.final_rank = None 
-        self.dataset = TensorDataset(torch.from_numpy(gene_expression).float(), torch.from_numpy(spatial).float(), torch.from_numpy(label))
+        self.dataset = TensorDataset(torch.from_numpy(gene_expression).float(), torch.from_numpy(spatial).float(), torch.from_numpy(label),
+                                     *([] if batch is None else [torch.from_numpy(batch)]))
         self.train_loader = DataLoader(self.dataset, batch_size=4096, shuffle=True)
         self.test_loader = DataLoader(self.dataset, batch_size=4096, shuffle=True)
         self.optimizer = optim.Adam(self.model.parameters(), lr=1e-3, weight_decay=1e-4)
@@ -37,8 +49,8 @@ class River:
     
     def train(self, epoch=200):   
         for epoch in range(epoch):
-            for data, pos, targets in self.train_loader:
-                outputs = self.model(data.to(self.device), pos.to(self.device))
+            for data, pos, targets, *batch in self.train_loader:
+                outputs = self.model(data.to(self.device), pos.to(self.device), *[b.to(self.device) for b in batch])
                 loss = self.loss(outputs, targets.to(self.device))
                 # Backward and optimize
                 self.optimizer.zero_grad()
@@ -52,8 +64,8 @@ class River:
             with torch.no_grad():
                 correct = 0
                 total = 0
-                for data, pos, targets in self.test_loader:
-                    outputs = self.model(data.to(self.device), pos.to(self.device))
+                for data, pos, targets, *batch in self.test_loader:
+                    outputs = self.model(data.to(self.device), pos.to(self.device), *[b.to(self.device) for b in batch])
                     _, predicted = torch.max(outputs.data, 1)
                     #print(predicted)
                     total += targets.size(0)
@@ -75,25 +87,27 @@ class River:
 
         self.model.eval()
 
-        self.model.to('cuda:3')
+        self.model.to(self.device)
 
-        for data, position, label in tqdm(test_loader):
+        for data, position, label, *batch in tqdm(test_loader):
+            # The batch indicator is held fixed: it conditions the model but gets no attribution.
+            batch = tuple(b.to(self.device) for b in batch) or None
             
-            ig_attribution = ig.attribute((data.to('cuda:3'), position.to('cuda:3')), baselines=(torch.zeros(32, self.n_features).to('cuda:3'), position.to('cuda:3')), target=label.to('cuda:3'))
+            ig_attribution = ig.attribute((data.to(self.device), position.to(self.device)), baselines=(torch.zeros(32, self.n_features).to(self.device), position.to(self.device)), target=label.to(self.device), additional_forward_args=batch)
             
             #ig_attributions += torch.nn.functional.normalize(abs(ig_attribution.cpu()).reshape(-1, adata.X.shape[1]), dim=-1).sum(0)
             ig_attributions.append(abs(ig_attribution[0].cpu().detach()))
             
             del ig_attribution
 
-            dl_attribution = dl.attribute((data.to('cuda:3'), position.to('cuda:3')), baselines=(torch.zeros(32, self.n_features).to('cuda:3'), position.to('cuda:3')), target=label.to('cuda:3'))
+            dl_attribution = dl.attribute((data.to(self.device), position.to(self.device)), baselines=(torch.zeros(32, self.n_features).to(self.device), position.to(self.device)), target=label.to(self.device), additional_forward_args=batch)
             
             #dl_attributions += torch.nn.functional.normalize(abs(dl_attribution.cpu()).reshape(-1, adata.X.shape[1]), dim=-1).sum(0)
             dl_attributions.append(abs(dl_attribution[0].cpu().detach()))
 
             del dl_attribution
 
-            sl_attribution = sl.attribute((data.to('cuda:3'), position.to('cuda:3')), baselines=(torch.zeros(32, self.n_features).to('cuda:3'), position.to('cuda:3')), target=label.to('cuda:3'))
+            sl_attribution = sl.attribute((data.to(self.device), position.to(self.device)), baselines=(torch.zeros(32, self.n_features).to(self.device), position.to(self.device)), target=label.to(self.device), additional_forward_args=batch)
             
             sl_attributions.append(abs(sl_attribution[0].cpu().detach()))
             
@@ -150,10 +164,10 @@ class River:
         return self.final_rank[:200].index.values 
         
     def save_model(self, path):
-        torch.save(path, self.model)
+        torch.save({'state_dict': self.model.state_dict()}, path)
         
     def load_model(self, path):
-        self.model.load_state_dict(torch.load(path)['state_dict'])
-        
-    
-
+        """Load weights into a River built with the same genes, classes and batches."""
+        checkpoint = torch.load(path, map_location=self.device, weights_only=True)
+        self.model.load_state_dict(checkpoint.get('state_dict', checkpoint))
+        self.model.eval()
